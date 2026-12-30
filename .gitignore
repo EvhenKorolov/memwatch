@@ -1,0 +1,4 @@
+/target
+*.exe
+memwatch.ini
+memwatch*.log
