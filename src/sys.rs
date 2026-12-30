@@ -16,7 +16,7 @@ pub const MB: u64 = 1024 * 1024;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtQuerySystemInformation(class: u32, buf: *mut c_void, len: u32, need: *mut u32) -> i32;
+    pub fn NtQuerySystemInformation(class: u32, buf: *mut c_void, len: u32, need: *mut u32) -> i32;
 }
 
 /// pid может быть выдан повторно, поэтому процесс опознаётся вместе со временем запуска.

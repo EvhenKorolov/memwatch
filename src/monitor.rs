@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::origin::{Origin, Origins};
 use crate::sys::{self, Gpu, Key, MB, Memory, Proc};
 
 /// Системные процессы: не чистим, не закрываем, не считаем родителями программ.
@@ -91,7 +92,26 @@ pub struct App {
     pub gpu_ram: u64,
 }
 
+impl Proc {
+    pub fn value(&self, by: Sort) -> u64 {
+        match by {
+            Sort::Ram => self.ram(),
+            Sort::Private => self.private,
+            Sort::Gpu => self.gpu,
+        }
+    }
+}
+
 impl App {
+    /// Главный процесс: одноимённый с программой, запущенный раньше других.
+    pub fn main(&self) -> Option<&Proc> {
+        self.procs
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case(&self.name))
+            .min_by_key(|p| p.created)
+            .or(self.procs.first())
+    }
+
     pub fn value(&self, by: Sort) -> u64 {
         match by {
             Sort::Ram => self.ram,
@@ -174,6 +194,7 @@ pub struct Monitor {
     pub apps: Vec<App>,
     pub breakdown: Breakdown,
     gpu: Gpu,
+    origins: Origins,
     seen: HashMap<Key, Seen>,
     trimmed: HashMap<Key, Instant>,
     low_since: Option<Instant>,
@@ -192,6 +213,7 @@ impl Monitor {
             apps: vec![],
             breakdown: Breakdown::default(),
             gpu: Gpu::new(),
+            origins: Origins::default(),
             seen: HashMap::new(),
             trimmed: HashMap::new(),
             low_since: None,
@@ -202,6 +224,7 @@ impl Monitor {
     pub fn sample(&mut self) -> Result<(), String> {
         let mut procs = sys::processes()?;
         let gpu_total = self.gpu.read(&mut procs);
+        self.origins.refresh(&procs);
         self.update(Instant::now(), sys::memory(), gpu_total, &procs);
         Ok(())
     }
@@ -240,9 +263,17 @@ impl Monitor {
             (mem.available < self.cfg.min_available_mb * MB).then(|| self.low_since.unwrap_or(now));
     }
 
+    pub fn origin(&self, p: &Proc) -> Origin {
+        self.origins.get(p.key()).cloned().unwrap_or_default()
+    }
+
     /// Упорядочивает список по выбранному в настройках столбцу.
     pub fn sort(&mut self) {
         let by = self.cfg.sort;
+        for a in &mut self.apps {
+            a.procs
+                .sort_by_key(|p| (std::cmp::Reverse(p.value(by)), p.key()));
+        }
         self.apps.sort_by(|a, b| {
             b.value(by)
                 .cmp(&a.value(by))

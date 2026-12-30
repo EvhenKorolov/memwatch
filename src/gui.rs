@@ -24,7 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{Config, beside_exe};
 use crate::draw::{self, Align, Canvas, Color, Font, Painter, Rect, Theme};
 use crate::monitor::{App, Monitor, Sort, is_system};
-use crate::sys::{self, Key, MB, wide};
+use crate::origin::Origin;
+use crate::sys::{self, Key, MB, Proc, wide};
 use crate::{gb, mb};
 
 const CLASS: &str = "MemWatchWindow";
@@ -39,10 +40,23 @@ const ID_AUTO: usize = 103;
 const ID_OPEN: usize = 201;
 const ID_EXIT: usize = 202;
 const ROWS: usize = 500;
-const ROW_H: f32 = 46.0;
+const ROW_H: f32 = 60.0;
 const HISTORY: usize = 60;
 
 type AppId = (String, bool);
+
+/// Строка списка: программа или, если она раскрыта, один из её процессов.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Line {
+    App(usize),
+    Proc(usize, usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Selected {
+    app: AppId,
+    process: Option<Key>,
+}
 
 struct Closing {
     name: String,
@@ -58,6 +72,7 @@ enum Hit {
     Thumb,
     Clean,
     Close,
+    Folder,
     Auto,
 }
 
@@ -67,7 +82,8 @@ struct State {
     theme: Theme,
     history: VecDeque<f32>,
     status: String,
-    selected: Option<AppId>,
+    selected: Option<Selected>,
+    expanded: Option<AppId>,
     hover: Hit,
     focus: Hit,
     scroll: f32,
@@ -194,6 +210,7 @@ struct Layout {
     rows: Rect,
     clean: Rect,
     close: Rect,
+    folder: Rect,
     auto: Rect,
     status: Rect,
 }
@@ -207,9 +224,10 @@ impl Layout {
             top: Rect::new(pad, 12.0, inner, 168.0),
             list,
             rows: Rect::new(pad + 8.0, list.y + 36.0, inner - 16.0, list.h - 44.0),
-            clean: Rect::new(pad, y, 156.0, 36.0),
-            close: Rect::new(pad + 168.0, y, 176.0, 36.0),
-            auto: Rect::new(w - pad - 178.0, y, 178.0, 36.0),
+            clean: Rect::new(pad, y, 144.0, 36.0),
+            close: Rect::new(pad + 154.0, y, 164.0, 36.0),
+            folder: Rect::new(pad + 328.0, y, 154.0, 36.0),
+            auto: Rect::new(w - pad - 160.0, y, 160.0, 36.0),
             status: Rect::new(pad, y + 44.0, inner, 22.0),
         }
     }
@@ -239,6 +257,8 @@ impl Layout {
             Hit::Clean
         } else if on(&self.close) {
             Hit::Close
+        } else if on(&self.folder) {
+            Hit::Folder
         } else if on(&self.auto) {
             Hit::Auto
         } else if let Some(i) = (0..COLUMNS.len()).find(|&i| on(&self.header(i))) {
@@ -271,8 +291,72 @@ impl State {
     }
 
     fn selected_index(&self) -> Option<usize> {
-        let id = self.selected.as_ref()?;
+        let id = &self.selected.as_ref()?.app;
         self.apps().iter().position(|a| a.id() == *id)
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        let mut out = Vec::with_capacity(self.apps().len());
+        for (i, a) in self.apps().iter().enumerate() {
+            out.push(Line::App(i));
+            if self.expanded.as_ref() == Some(&a.id()) {
+                out.extend((0..a.procs.len()).map(|j| Line::Proc(i, j)));
+            }
+        }
+        out
+    }
+
+    fn describe(&self, line: Line) -> Selected {
+        match line {
+            Line::App(i) => Selected {
+                app: self.apps()[i].id(),
+                process: None,
+            },
+            Line::Proc(i, j) => Selected {
+                app: self.apps()[i].id(),
+                process: Some(self.apps()[i].procs[j].key()),
+            },
+        }
+    }
+
+    fn selected_line(&self) -> Option<usize> {
+        let want = self.selected.as_ref()?;
+        self.lines().iter().position(|&l| self.describe(l) == *want)
+    }
+
+    /// Выбранный процесс, а если выбрана программа целиком - её главный процесс.
+    fn selected_process(&self) -> Option<&Proc> {
+        let app = &self.apps()[self.selected_index()?];
+        match self.selected.as_ref()?.process {
+            Some(key) => app.procs.iter().find(|p| p.key() == key),
+            None => app.main(),
+        }
+    }
+
+    /// Полные сведения о выбранном процессе для нижней строки.
+    fn details(&self) -> Option<String> {
+        let p = self.selected_process()?;
+        let o = self.monitor.origin(p);
+        let parent = self
+            .apps()
+            .iter()
+            .flat_map(|a| &a.procs)
+            .find(|x| x.pid == p.ppid && x.created <= p.created)
+            .map_or("уже завершён".into(), |x| {
+                format!("{} (PID {})", x.name, x.pid)
+            });
+        let owner = owner_text(&o, is_system(p));
+        Some(format!(
+            "{} · PID {} · владелец: {owner} · кем запущен: {parent}",
+            p.name, p.pid
+        ))
+    }
+
+    fn toggle_expanded(&mut self) {
+        let Some(app) = self.selected.as_ref().map(|s| s.app.clone()) else {
+            return;
+        };
+        self.expanded = (self.expanded.as_ref() != Some(&app)).then_some(app);
     }
 
     fn can_close(&self) -> bool {
@@ -283,7 +367,10 @@ impl State {
     }
 
     fn select(&mut self, i: usize, l: &Layout) {
-        self.selected = self.apps().get(i).map(App::id);
+        self.selected = self.lines().get(i).map(|&line| self.describe(line));
+        if let Some(text) = self.details() {
+            self.status = text;
+        }
         let top = i as f32 * ROW_H;
         self.scroll = self
             .scroll
@@ -291,7 +378,7 @@ impl State {
     }
 
     fn scroll_to(&mut self, y: f32, l: &Layout) {
-        self.scroll = y.clamp(0.0, l.max_scroll(self.apps().len()));
+        self.scroll = y.clamp(0.0, l.max_scroll(self.lines().len()));
     }
 
     fn draw(&self, c: &mut Canvas, w: f32, h: f32) {
@@ -328,6 +415,24 @@ impl State {
             color,
             Align::Center,
         );
+        let found = self.selected_process().is_some();
+        c.fill(
+            l.folder,
+            9.0,
+            if found {
+                face(Hit::Folder, t.track, t.selected)
+            } else {
+                t.card
+            },
+        );
+        let color = if found { t.text } else { t.muted };
+        c.text(
+            "Открыть папку",
+            l.folder,
+            Font::Strong,
+            color,
+            Align::Center,
+        );
 
         let on = self.monitor.cfg.auto_clean;
         let track = Rect::new(l.auto.right() - 44.0, l.auto.y + 7.0, 42.0, 22.0);
@@ -346,6 +451,7 @@ impl State {
         let ring = match self.focus {
             Hit::Clean => Some(l.clean),
             Hit::Close => Some(l.close),
+            Hit::Folder => Some(l.folder),
             Hit::Auto => Some(l.auto),
             _ => None,
         };
@@ -464,9 +570,10 @@ impl State {
         }
         c.clip(Some(l.rows));
         let biggest = self.apps().first().map_or(1, |a| a.value(by).max(1)) as f32;
-        let chosen = self.selected_index();
+        let chosen = self.selected_line();
         let first = (self.scroll / ROW_H) as usize;
-        for (i, a) in self.apps().iter().enumerate().skip(first) {
+        let lines = self.lines();
+        for (i, &line) in lines.iter().enumerate().skip(first) {
             let y = l.rows.y + i as f32 * ROW_H - self.scroll;
             if y > l.rows.bottom() {
                 break;
@@ -477,44 +584,89 @@ impl State {
             } else if self.hover == Hit::Row(i) {
                 c.fill(row, 9.0, t.hover);
             }
-            let name_w = (cell(0, 0.0, 0.0).x - row.x - 24.0).max(60.0);
-            let left = row.x + 12.0;
+            let (a, process) = match line {
+                Line::App(i) => (&self.apps()[i], None),
+                Line::Proc(i, j) => (&self.apps()[i], Some(&self.apps()[i].procs[j])),
+            };
+            let origin = process
+                .or(a.main())
+                .map(|p| self.monitor.origin(p))
+                .unwrap_or_default();
+            let owner = owner_text(&origin, a.system);
+            let (name, note, value, gpu_ram, gpu) = match process {
+                None => {
+                    let open = self.expanded.as_ref() == Some(&a.id());
+                    let note = format!("процессов: {}  ·  {owner}", a.procs.len());
+                    (
+                        format!("{} {}", if open { "▾" } else { "▸" }, a.name),
+                        note,
+                        a.value(by),
+                        a.gpu_ram,
+                        a.gpu,
+                    )
+                }
+                Some(p) => {
+                    let whose = if origin.services.is_empty() {
+                        owner.to_owned()
+                    } else {
+                        origin.services.join(", ")
+                    };
+                    (
+                        format!("{}  ·  {}", p.name, p.pid),
+                        whose,
+                        p.value(by),
+                        p.gpu_ram,
+                        p.gpu,
+                    )
+                }
+            };
+            let indent = if process.is_some() { 36.0 } else { 12.0 };
+            let left = row.x + indent;
+            let name_w = (cell(0, 0.0, 0.0).x - left - 12.0).max(60.0);
+            let font = if process.is_some() {
+                Font::Body
+            } else {
+                Font::Strong
+            };
+            let color = if a.system { t.muted } else { t.text };
             c.text(
-                &a.name,
-                Rect::new(left, y + 4.0, name_w * 0.6, 22.0),
-                Font::Strong,
-                if a.system { t.muted } else { t.text },
+                name,
+                Rect::new(left, y + 4.0, name_w * 0.52, 20.0),
+                font,
+                color,
                 Align::Left,
             );
-            let kind = if a.system {
-                "  ·  системный"
+            let side = Rect::new(left + name_w * 0.54, y + 4.0, name_w * 0.46, 20.0);
+            c.text(note, side, Font::Small, t.muted, Align::Right);
+            let path = if origin.path.is_empty() {
+                "процесс ядра Windows, без файла"
             } else {
-                ""
+                &origin.path
             };
             c.text(
-                format!("процессов: {}{kind}", a.procs.len()),
-                Rect::new(left + name_w * 0.6, y + 4.0, name_w * 0.4, 22.0),
+                path,
+                Rect::new(left, y + 24.0, name_w, 18.0),
                 Font::Small,
                 t.muted,
-                Align::Right,
+                Align::Left,
             );
-            let bar = Rect::new(left, y + 31.0, name_w, 5.0);
             // Полоска показывает выбранный столбец, доля видеоядра - его цветом.
-            let value = a.value(by);
-            let gpu = if by == Sort::Ram { a.gpu_ram } else { a.gpu }.min(value);
+            let bar = Rect::new(left, y + 47.0, name_w, 5.0);
+            let gpu = if by == Sort::Ram { gpu_ram } else { gpu }.min(value);
             c.fill(bar, 2.5, t.track);
             let width = |n: u64| name_w * n as f32 / biggest;
+            let main = if a.system {
+                draw::OTHER
+            } else {
+                draw::PROGRAMS
+            };
             c.fill(
                 Rect {
                     w: width(value).max(3.0),
                     ..bar
                 },
                 2.5,
-                if a.system {
-                    draw::OTHER
-                } else {
-                    draw::PROGRAMS
-                },
+                main,
             );
             c.fill(
                 Rect {
@@ -525,22 +677,17 @@ impl State {
                 draw::GPU,
             );
             for (k, &(column, _, _)) in COLUMNS.iter().enumerate() {
+                let n = process.map_or_else(|| a.value(column), |p| p.value(column));
                 let (font, color) = if column == by {
-                    (Font::Strong, t.text)
+                    (font, t.text)
                 } else {
                     (Font::Body, t.muted)
                 };
-                c.text(
-                    mb(a.value(column)),
-                    cell(k, y, ROW_H),
-                    font,
-                    color,
-                    Align::Right,
-                );
+                c.text(mb(n), cell(k, y, ROW_H), font, color, Align::Right);
             }
         }
         c.clip(None);
-        if let Some(thumb) = l.thumb(self.apps().len(), self.scroll) {
+        if let Some(thumb) = l.thumb(lines.len(), self.scroll) {
             let over = self.hover == Hit::Thumb || self.drag.is_some();
             c.fill(thumb, 3.0, if over { t.muted } else { t.track });
         }
@@ -597,6 +744,8 @@ fn sample(hwnd: HWND) {
     let Some(result) = with_state(|s| {
         s.monitor.sample()?;
         let used = 1.0 - s.monitor.mem.available as f32 / s.monitor.mem.total.max(1) as f32;
+        let l = layout(hwnd, s.painter.scale);
+        s.scroll_to(s.scroll, &l);
         if s.history.len() == HISTORY {
             s.history.pop_front();
         }
@@ -639,6 +788,37 @@ fn sample(hwnd: HWND) {
             draw::redraw(hwnd);
         }
         Err(e) => say(hwnd, &format!("Ошибка замера: {e}")),
+    }
+}
+
+/// Показывает файл выбранного процесса в Проводнике.
+fn open_folder(hwnd: HWND) {
+    let Some(found) = with_state(|s| s.selected_process().map(|p| s.monitor.origin(p).path)) else {
+        return;
+    };
+    match found.as_deref() {
+        None => hint(hwnd, "Сначала выберите программу в списке"),
+        Some("") => hint(hwnd, "Это процесс ядра Windows, файла у него нет"),
+        Some(path) => unsafe {
+            let args = wide(&format!("/select,\"{path}\""));
+            ShellExecuteW(
+                hwnd,
+                null(),
+                wide("explorer.exe").as_ptr(),
+                args.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        },
+    }
+}
+
+/// Владельца системных процессов Windows сообщает только администратору.
+fn owner_text(o: &Origin, system: bool) -> &str {
+    match (o.owner.as_str(), system) {
+        ("", true) => "система",
+        ("", false) => "нет доступа",
+        (name, _) => name,
     }
 }
 
@@ -776,6 +956,7 @@ fn press(hwnd: HWND, hit: Hit) {
         Hit::Header(by) => sort_by(hwnd, by),
         Hit::Clean => clean(hwnd, false),
         Hit::Close => close_selected(hwnd),
+        Hit::Folder => open_folder(hwnd),
         Hit::Auto => toggle_auto(hwnd),
         _ => {}
     }
@@ -790,7 +971,7 @@ fn mouse_move(hwnd: HWND, lp: LPARAM) {
     let changed = with_state(|s| {
         let l = layout(hwnd, s.painter.scale);
         let (x, y) = mouse(lp, s.painter.scale);
-        let rows = s.apps().len();
+        let rows = s.lines().len();
         if let (Some(grab), Some(t)) = (s.drag, l.thumb(rows, s.scroll)) {
             let share = (y - grab - l.rows.y) / (l.rows.h - t.h).max(1.0);
             s.scroll_to(share * l.max_scroll(rows), &l);
@@ -815,11 +996,17 @@ fn mouse_down(hwnd: HWND, lp: LPARAM) {
     let hit = with_state(|s| {
         let l = layout(hwnd, s.painter.scale);
         let (x, y) = mouse(lp, s.painter.scale);
-        let rows = s.apps().len();
+        let rows = s.lines().len();
         let hit = l.hit(x, y, rows, s.scroll);
         s.focus = Hit::Nothing;
         match hit {
-            Hit::Row(i) => s.select(i, &l),
+            Hit::Row(i) => {
+                s.select(i, &l);
+                if s.selected.as_ref().is_some_and(|x| x.process.is_none()) {
+                    s.toggle_expanded();
+                    s.scroll_to(s.scroll, &l);
+                }
+            }
             Hit::Thumb => {
                 s.drag = l.thumb(rows, s.scroll).map(|t| y - t.y);
                 unsafe { SetCapture(hwnd) };
@@ -845,9 +1032,9 @@ fn wheel(hwnd: HWND, wp: WPARAM) {
 fn key_down(hwnd: HWND, key: u16) -> bool {
     let action = with_state(|s| {
         let l = layout(hwnd, s.painter.scale);
-        let last = s.apps().len().saturating_sub(1);
+        let last = s.lines().len().saturating_sub(1);
         let page = (l.rows.h / ROW_H) as usize;
-        let at = s.selected_index();
+        let at = s.selected_line();
         let go = |s: &mut State, i: usize| {
             s.select(i.min(last), &l);
             Some(Hit::Nothing)
@@ -864,14 +1051,20 @@ fn key_down(hwnd: HWND, key: u16) -> bool {
             VK_TAB => {
                 let back = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
                 s.focus = match (s.focus, back) {
-                    (Hit::Clean, false) | (Hit::Auto, true) => Hit::Close,
-                    (Hit::Close, false) | (Hit::Nothing, true) => Hit::Auto,
+                    (Hit::Clean, false) | (Hit::Folder, true) => Hit::Close,
+                    (Hit::Close, false) | (Hit::Auto, true) => Hit::Folder,
+                    (Hit::Folder, false) | (Hit::Nothing, true) => Hit::Auto,
                     (Hit::Auto, false) | (Hit::Clean, true) => Hit::Nothing,
                     _ => Hit::Clean,
                 };
                 Some(Hit::Nothing)
             }
-            VK_RETURN | VK_SPACE => Some(s.focus),
+            VK_RETURN | VK_SPACE => {
+                if s.focus == Hit::Nothing {
+                    s.toggle_expanded();
+                }
+                Some(s.focus)
+            }
             _ => None,
         }
     });
@@ -898,11 +1091,11 @@ fn typed(hwnd: HWND, c: char) {
         }
         s.search.0.extend(c.to_lowercase());
         s.search.1 = Some(now);
-        if let Some(i) = s
-            .apps()
-            .iter()
-            .position(|a| a.name.to_lowercase().starts_with(&s.search.0))
-        {
+        let found = s.lines().iter().position(|&line| match line {
+            Line::App(i) => s.apps()[i].name.to_lowercase().starts_with(&s.search.0),
+            Line::Proc(..) => false,
+        });
+        if let Some(i) = found {
             let l = layout(hwnd, s.painter.scale);
             s.select(i, &l);
         }
@@ -1071,6 +1264,7 @@ pub fn run(cfg: Config, hidden: bool) {
             history: VecDeque::with_capacity(HISTORY),
             status: "Слежу за памятью. Крестик прячет окно в трей".into(),
             selected: None,
+            expanded: None,
             hover: Hit::Nothing,
             focus: Hit::Nothing,
             scroll: 0.0,
@@ -1107,7 +1301,10 @@ mod tests {
         let at = |(x, y), scroll| l.hit(x, y, 50, scroll);
         assert_eq!(at(mid(&l.clean), 0.0), Hit::Clean);
         assert_eq!(at(mid(&l.close), 0.0), Hit::Close);
+        assert_eq!(at(mid(&l.folder), 0.0), Hit::Folder);
         assert_eq!(at(mid(&l.auto), 0.0), Hit::Auto);
+        let narrow = Layout::new(704.0, 480.0);
+        assert!(narrow.folder.right() < narrow.auto.x);
         assert_eq!(at(mid(&l.header(0)), 0.0), Hit::Header(Sort::Ram));
         assert_eq!(at(mid(&l.header(2)), 0.0), Hit::Header(Sort::Gpu));
         let first = (l.rows.x + 20.0, l.rows.y + 5.0);

@@ -8,6 +8,7 @@ mod config;
 mod draw;
 mod gui;
 mod monitor;
+mod origin;
 mod sys;
 
 use config::{Config, beside_exe};
@@ -70,6 +71,9 @@ fn report(cfg: Config) -> Result<(), String> {
             mb(a.gpu),
             if a.system { "  система" } else { "" }
         );
+        if let Some(o) = a.main().map(|p| m.origin(p)) {
+            println!("    {}  [{}]", o.path, o.owner);
+        }
     }
     Ok(())
 }

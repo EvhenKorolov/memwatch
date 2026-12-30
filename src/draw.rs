@@ -250,7 +250,13 @@ impl Painter {
                 Align::Right => DT_RIGHT,
             };
             let mut r = rect(&t.at);
-            let flags = align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+            // Путь сокращаем в середине, чтобы имя файла осталось видно.
+            let cut = if t.text.contains('\\') {
+                DT_PATH_ELLIPSIS
+            } else {
+                DT_END_ELLIPSIS
+            };
+            let flags = align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | cut;
             DrawTextW(dc, wide(&t.text).as_ptr(), -1, &mut r, flags);
             RestoreDC(dc, saved);
         }
