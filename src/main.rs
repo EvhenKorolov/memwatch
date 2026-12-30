@@ -57,16 +57,16 @@ fn report(cfg: Config) -> Result<(), String> {
     let (a, b) = summary(&m);
     println!("{a}\n{b}\n");
     println!(
-        "{:32}{:>6}{:>11}{:>9}{:>9}",
-        "Программа, МБ", "Проц.", "Выделено", "В ОЗУ", "Видео"
+        "{:32}{:>6}{:>9}{:>11}{:>9}",
+        "Программа, МБ", "Проц.", "В ОЗУ", "Выделено", "Видео"
     );
     for a in m.apps.iter().take(20) {
         let name: String = a.name.chars().take(31).collect();
         println!(
-            "{name:32}{:>6}{:>11}{:>9}{:>9}{}",
+            "{name:32}{:>6}{:>9}{:>11}{:>9}{}",
             a.procs.len(),
+            mb(a.ram),
             mb(a.private),
-            mb(a.ws),
             mb(a.gpu),
             if a.system { "  система" } else { "" }
         );

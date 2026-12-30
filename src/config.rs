@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+use crate::monitor::Sort;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub auto_clean: bool,
@@ -17,6 +19,7 @@ pub struct Config {
     pub exclude: Vec<String>,
     /// auto, light или dark
     pub theme: String,
+    pub sort: Sort,
 }
 
 impl Default for Config {
@@ -33,6 +36,7 @@ impl Default for Config {
             interval_sec: 5,
             exclude: vec!["mstsc".into(), "anydesk".into(), "1cv8".into()],
             theme: "auto".into(),
+            sort: Sort::default(),
         }
     }
 }
@@ -66,6 +70,7 @@ impl Config {
                 "alert_every_sec" => set(&mut c.alert_every_sec, 30),
                 "interval_sec" => set(&mut c.interval_sec, 1),
                 "theme" if ["auto", "light", "dark"].contains(&value) => c.theme = value.into(),
+                "sort" => c.sort = Sort::parse(value).unwrap_or_default(),
                 "exclude" => {
                     c.exclude = value
                         .split(',')
@@ -99,7 +104,9 @@ impl Config {
              # Программы, которые автоочистка не трогает, через запятую, без .exe\n\
              exclude = {}\n\
              # Оформление: auto (как в Windows), light или dark\n\
-             theme = {}\n",
+             theme = {}\n\
+             # Сортировка: ram (сейчас в ОЗУ), private (выделено) или gpu (видеоядро)\n\
+             sort = {}\n",
             self.auto_clean,
             self.min_available_mb,
             self.low_for_sec,
@@ -110,7 +117,8 @@ impl Config {
             self.alert_every_sec,
             self.interval_sec,
             self.exclude.join(", "),
-            self.theme
+            self.theme,
+            self.sort.name()
         )
     }
 
@@ -140,6 +148,7 @@ mod tests {
         let c = Config {
             auto_clean: false,
             idle_sec: 77,
+            sort: Sort::Gpu,
             ..Config::default()
         };
         assert_eq!(Config::parse(&c.to_text()), c);

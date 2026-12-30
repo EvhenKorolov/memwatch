@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Config, beside_exe};
 use crate::draw::{self, Align, Canvas, Color, Font, Painter, Rect, Theme};
-use crate::monitor::{App, Monitor, is_system};
+use crate::monitor::{App, Monitor, Sort, is_system};
 use crate::sys::{self, Key, MB, wide};
 use crate::{gb, mb};
 
@@ -38,7 +38,7 @@ const ID_CLOSE: usize = 102;
 const ID_AUTO: usize = 103;
 const ID_OPEN: usize = 201;
 const ID_EXIT: usize = 202;
-const ROWS: usize = 60;
+const ROWS: usize = 500;
 const ROW_H: f32 = 46.0;
 const HISTORY: usize = 60;
 
@@ -54,6 +54,7 @@ struct Closing {
 enum Hit {
     Nothing,
     Row(usize),
+    Header(Sort),
     Thumb,
     Clean,
     Close,
@@ -213,6 +214,11 @@ impl Layout {
         }
     }
 
+    fn header(&self, i: usize) -> Rect {
+        let x = self.rows.right() - COLUMNS[i].2 - COLUMN_W;
+        Rect::new(x, self.list.y + 8.0, COLUMN_W, 26.0)
+    }
+
     fn max_scroll(&self, rows: usize) -> f32 {
         (rows as f32 * ROW_H - self.rows.h).max(0.0)
     }
@@ -235,6 +241,8 @@ impl Layout {
             Hit::Close
         } else if on(&self.auto) {
             Hit::Auto
+        } else if let Some(i) = (0..COLUMNS.len()).find(|&i| on(&self.header(i))) {
+            Hit::Header(COLUMNS[i].0)
         } else if self
             .thumb(rows, scroll)
             .is_some_and(|t| t.grow(4.0).contains(x, y))
@@ -250,11 +258,12 @@ impl Layout {
 }
 
 /// Правые края числовых столбцов, считая от правого края списка.
-const COLUMNS: [(&str, f32); 3] = [
-    ("Выделено, МБ", 250.0),
-    ("В ОЗУ, МБ", 140.0),
-    ("Видеоядро, МБ", 22.0),
+const COLUMNS: [(Sort, &str, f32); 3] = [
+    (Sort::Ram, "В ОЗУ, МБ", 262.0),
+    (Sort::Private, "Выделено, МБ", 142.0),
+    (Sort::Gpu, "Видеоядро, МБ", 22.0),
 ];
+const COLUMN_W: f32 = 116.0;
 
 impl State {
     fn apps(&self) -> &[App] {
@@ -436,20 +445,25 @@ impl State {
         c.fill(l.list, 14.0, t.card);
         let head = Rect::new(l.rows.x + 12.0, l.list.y + 8.0, 200.0, 26.0);
         c.text("Программа", head, Font::Small, t.muted, Align::Left);
-        let cell = |i: usize, y: f32, h: f32| {
-            Rect::new(l.rows.right() - COLUMNS[i].1 - 110.0, y, 110.0, h)
+        let cell = |i: usize, y: f32, h: f32| Rect {
+            y,
+            h,
+            ..l.header(i)
         };
-        for (i, (title, _)) in COLUMNS.iter().enumerate() {
-            c.text(
-                *title,
-                cell(i, head.y, head.h),
-                Font::Small,
-                t.muted,
-                Align::Right,
-            );
+        let by = self.monitor.cfg.sort;
+        for (i, &(column, title, _)) in COLUMNS.iter().enumerate() {
+            let active = column == by;
+            let title = if active {
+                format!("▼ {title}")
+            } else {
+                title.into()
+            };
+            let bright = active || self.hover == Hit::Header(column);
+            let color = if bright { t.text } else { t.muted };
+            c.text(title, l.header(i), Font::Small, color, Align::Right);
         }
         c.clip(Some(l.rows));
-        let biggest = self.apps().first().map_or(1, |a| a.private.max(1)) as f32;
+        let biggest = self.apps().first().map_or(1, |a| a.value(by).max(1)) as f32;
         let chosen = self.selected_index();
         let first = (self.scroll / ROW_H) as usize;
         for (i, a) in self.apps().iter().enumerate().skip(first) {
@@ -485,13 +499,14 @@ impl State {
                 Align::Right,
             );
             let bar = Rect::new(left, y + 31.0, name_w, 5.0);
-            // Доля видеоядра показана его цветом: она часть выделенной памяти.
-            let gpu = a.gpu.min(a.private);
+            // Полоска показывает выбранный столбец, доля видеоядра - его цветом.
+            let value = a.value(by);
+            let gpu = if by == Sort::Ram { a.gpu_ram } else { a.gpu }.min(value);
             c.fill(bar, 2.5, t.track);
             let width = |n: u64| name_w * n as f32 / biggest;
             c.fill(
                 Rect {
-                    w: width(a.private).max(3.0),
+                    w: width(value).max(3.0),
                     ..bar
                 },
                 2.5,
@@ -509,13 +524,19 @@ impl State {
                 2.5,
                 draw::GPU,
             );
-            for (k, n) in [a.private, a.ws, a.gpu].into_iter().enumerate() {
-                let (font, color) = if k == 0 {
+            for (k, &(column, _, _)) in COLUMNS.iter().enumerate() {
+                let (font, color) = if column == by {
                     (Font::Strong, t.text)
                 } else {
                     (Font::Body, t.muted)
                 };
-                c.text(mb(n), cell(k, y, ROW_H), font, color, Align::Right);
+                c.text(
+                    mb(a.value(column)),
+                    cell(k, y, ROW_H),
+                    font,
+                    color,
+                    Align::Right,
+                );
             }
         }
         c.clip(None);
@@ -589,12 +610,12 @@ fn sample(hwnd: HWND) {
         let pause = Duration::from_secs(m.cfg.alert_every_sec);
         let alert = (m.is_low(now) && s.last_alert.is_none_or(|t| now.duration_since(t) >= pause))
             .then(|| {
-                let big: Vec<String> = m
-                    .apps
+                let mut big: Vec<&App> = m.apps.iter().filter(|a| !a.system).collect();
+                big.sort_by_key(|a| std::cmp::Reverse(a.ram));
+                let big: Vec<String> = big
                     .iter()
-                    .filter(|a| !a.system)
                     .take(3)
-                    .map(|a| format!("{}: {} ГБ", a.name, gb(a.private)))
+                    .map(|a| format!("{}: {} ГБ", a.name, gb(a.ram)))
                     .collect();
                 format!(
                     "Доступно {} МБ. Больше всего занимают:\n{}",
@@ -737,8 +758,22 @@ fn toggle_auto(hwnd: HWND) {
     draw::redraw(hwnd);
 }
 
+fn sort_by(hwnd: HWND, by: Sort) {
+    let saved = with_state(|s| {
+        s.monitor.cfg.sort = by;
+        s.monitor.sort();
+        s.scroll = 0.0;
+        s.monitor.cfg.save(&beside_exe("memwatch.ini"))
+    });
+    if let Some(Err(e)) = saved {
+        say(hwnd, &format!("Не удалось сохранить настройки: {e}"));
+    }
+    draw::redraw(hwnd);
+}
+
 fn press(hwnd: HWND, hit: Hit) {
     match hit {
+        Hit::Header(by) => sort_by(hwnd, by),
         Hit::Clean => clean(hwnd, false),
         Hit::Close => close_selected(hwnd),
         Hit::Auto => toggle_auto(hwnd),
@@ -1073,6 +1108,8 @@ mod tests {
         assert_eq!(at(mid(&l.clean), 0.0), Hit::Clean);
         assert_eq!(at(mid(&l.close), 0.0), Hit::Close);
         assert_eq!(at(mid(&l.auto), 0.0), Hit::Auto);
+        assert_eq!(at(mid(&l.header(0)), 0.0), Hit::Header(Sort::Ram));
+        assert_eq!(at(mid(&l.header(2)), 0.0), Hit::Header(Sort::Gpu));
         let first = (l.rows.x + 20.0, l.rows.y + 5.0);
         assert_eq!(at(first, 0.0), Hit::Row(0));
         assert_eq!(at(first, ROW_H * 3.0), Hit::Row(3));

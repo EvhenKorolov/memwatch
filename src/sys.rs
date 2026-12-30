@@ -34,10 +34,18 @@ pub struct Proc {
     pub ws: u64,
     pub ws_private: u64,
     pub private: u64,
+    /// Выделено видеодрайвером.
     pub gpu: u64,
+    /// Из этого лежит в обычном ОЗУ, а не в памяти отдельной видеокарты.
+    pub gpu_ram: u64,
 }
 
 impl Proc {
+    /// Сколько ОЗУ держит только этот процесс, вместе с памятью видеоядра.
+    pub fn ram(&self) -> u64 {
+        self.ws_private + self.gpu_ram
+    }
+
     pub fn key(&self) -> Key {
         (self.pid, self.created)
     }
@@ -127,6 +135,7 @@ pub fn processes() -> Result<Vec<Proc>, String> {
                     ws_private: u64_at(8),
                     private: u64_at(200),
                     gpu: 0,
+                    gpu_ram: 0,
                 });
             }
             match u32_at(0) {
@@ -141,6 +150,7 @@ pub fn processes() -> Result<Vec<Proc>, String> {
 pub struct Gpu {
     query: PDH_HQUERY,
     per_process: PDH_HCOUNTER,
+    per_process_shared: PDH_HCOUNTER,
     shared: PDH_HCOUNTER,
     ok: bool,
 }
@@ -151,13 +161,16 @@ impl Gpu {
             let mut g = Self {
                 query: null_mut(),
                 per_process: null_mut(),
+                per_process_shared: null_mut(),
                 shared: null_mut(),
                 ok: false,
             };
             let a = wide(r"\GPU Process Memory(*)\Total Committed");
             let b = wide(r"\GPU Adapter Memory(*)\Shared Usage");
+            let c = wide(r"\GPU Process Memory(*)\Shared Usage");
             g.ok = PdhOpenQueryW(null(), 0, &mut g.query) == 0
                 && PdhAddEnglishCounterW(g.query, a.as_ptr(), 0, &mut g.per_process) == 0
+                && PdhAddEnglishCounterW(g.query, c.as_ptr(), 0, &mut g.per_process_shared) == 0
                 && PdhAddEnglishCounterW(g.query, b.as_ptr(), 0, &mut g.shared) == 0;
             g
         }
@@ -189,19 +202,50 @@ impl Gpu {
         }
     }
 
-    /// (выделено по pid, всего занято видеоядром в ОЗУ)
-    pub fn read(&self) -> (HashMap<u32, u64>, u64) {
+    fn by_pid(counter: PDH_HCOUNTER) -> HashMap<u32, u64> {
         let mut by_pid = HashMap::new();
-        if !self.ok || unsafe { PdhCollectQueryData(self.query) } != 0 {
-            return (by_pid, 0);
-        }
-        for (name, value) in Self::values(self.per_process) {
+        for (name, value) in Self::values(counter) {
             // Имя экземпляра: pid_1234_luid_...
             if let Some(pid) = name.split('_').nth(1).and_then(|s| s.parse().ok()) {
                 *by_pid.entry(pid).or_default() += value;
             }
         }
-        (by_pid, Self::values(self.shared).iter().map(|v| v.1).sum())
+        by_pid
+    }
+
+    /// Заполняет память видеоядра у процессов и возвращает, сколько ОЗУ оно занимает всего.
+    pub fn read(&self, procs: &mut [Proc]) -> u64 {
+        if !self.ok || unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return 0;
+        }
+        let committed = Self::by_pid(self.per_process);
+        let shared = Self::by_pid(self.per_process_shared);
+        let total = Self::values(self.shared).iter().map(|v| v.1).sum();
+        assign_gpu(procs, &committed, &shared, total);
+        total
+    }
+}
+
+/// Диспетчеру окон Windows приписывает и чужие поверхности: занято у него больше,
+/// чем он выделил. Таким процессам достаётся только то, что осталось от остальных.
+fn assign_gpu(
+    procs: &mut [Proc],
+    committed: &HashMap<u32, u64>,
+    shared: &HashMap<u32, u64>,
+    total: u64,
+) {
+    let get = |m: &HashMap<u32, u64>, pid| m.get(&pid).copied().unwrap_or(0);
+    let mut rest = total;
+    for p in procs.iter_mut() {
+        p.gpu = get(committed, p.pid);
+        p.gpu_ram = get(shared, p.pid);
+        if p.gpu_ram <= p.gpu {
+            rest = rest.saturating_sub(p.gpu_ram);
+        }
+    }
+    for p in procs.iter_mut().filter(|p| p.gpu_ram > p.gpu) {
+        p.gpu_ram = p.gpu.min(rest);
+        rest -= p.gpu_ram;
     }
 }
 
@@ -310,6 +354,20 @@ mod tests {
         assert!(me.ws >= me.ws_private && me.private > 0 && me.created > 0);
         let m = memory();
         assert!(m.available < m.total && m.commit < m.commit_limit && m.nonpaged > 0);
+    }
+
+    #[test]
+    fn window_manager_gets_only_the_remaining_video_memory() {
+        let proc = |pid| Proc {
+            pid,
+            ..Proc::default()
+        };
+        let mut list = [proc(1), proc(2), proc(3)];
+        let committed = HashMap::from([(1, 1300), (2, 600)]);
+        let shared = HashMap::from([(1, 18000), (2, 500)]);
+        assign_gpu(&mut list, &committed, &shared, 800);
+        assert_eq!(list.each_ref().map(|p| p.gpu_ram), [300, 500, 0]);
+        assert_eq!(list[0].gpu, 1300);
     }
 
     #[test]

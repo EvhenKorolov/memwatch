@@ -53,18 +53,53 @@ pub fn is_system(p: &Proc) -> bool {
     p.session == 0 || SYSTEM.contains(&p.name.to_lowercase().as_str())
 }
 
+/// По какому столбцу упорядочен список. Самые большие всегда вверху.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sort {
+    #[default]
+    Ram,
+    Private,
+    Gpu,
+}
+
+impl Sort {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ram => "ram",
+            Self::Private => "private",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Ram, Self::Private, Self::Gpu]
+            .into_iter()
+            .find(|v| v.name() == s)
+    }
+}
+
 /// Программа вместе со всеми дочерними процессами.
 #[derive(Clone, Debug, Default)]
 pub struct App {
     pub name: String,
     pub system: bool,
     pub procs: Vec<Proc>,
-    pub ws: u64,
+    /// В ОЗУ без общих страниц, вместе с памятью видеоядра.
+    pub ram: u64,
     pub private: u64,
     pub gpu: u64,
+    pub gpu_ram: u64,
 }
 
 impl App {
+    pub fn value(&self, by: Sort) -> u64 {
+        match by {
+            Sort::Ram => self.ram,
+            Sort::Private => self.private,
+            Sort::Gpu => self.gpu,
+        }
+    }
+
     pub fn id(&self) -> (String, bool) {
         (self.name.to_lowercase(), self.system)
     }
@@ -92,14 +127,13 @@ pub fn group_apps(procs: &[Proc]) -> Vec<App> {
                 system,
                 ..App::default()
             });
-        app.ws += p.ws;
+        app.ram += p.ram();
+        app.gpu_ram += p.gpu_ram;
         app.private += p.private;
         app.gpu += p.gpu;
         app.procs.push(p.clone());
     }
-    let mut list: Vec<App> = apps.into_values().collect();
-    list.sort_by(|a, b| b.private.cmp(&a.private).then_with(|| a.name.cmp(&b.name)));
-    list
+    apps.into_values().collect()
 }
 
 /// Куда делась физическая память.
@@ -167,10 +201,7 @@ impl Monitor {
 
     pub fn sample(&mut self) -> Result<(), String> {
         let mut procs = sys::processes()?;
-        let (by_pid, gpu_total) = self.gpu.read();
-        for p in &mut procs {
-            p.gpu = by_pid.get(&p.pid).copied().unwrap_or(0);
-        }
+        let gpu_total = self.gpu.read(&mut procs);
         self.update(Instant::now(), sys::memory(), gpu_total, &procs);
         Ok(())
     }
@@ -203,9 +234,20 @@ impl Monitor {
         self.trimmed.retain(|k, _| live.contains_key(k));
         self.seen = live;
         self.apps = group_apps(procs);
+        self.sort();
         self.breakdown = Breakdown::new(&mem, gpu_total, procs);
         self.low_since =
             (mem.available < self.cfg.min_available_mb * MB).then(|| self.low_since.unwrap_or(now));
+    }
+
+    /// Упорядочивает список по выбранному в настройках столбцу.
+    pub fn sort(&mut self) {
+        let by = self.cfg.sort;
+        self.apps.sort_by(|a, b| {
+            b.value(by)
+                .cmp(&a.value(by))
+                .then_with(|| a.id().cmp(&b.id()))
+        });
     }
 
     pub fn is_low(&self, now: Instant) -> bool {
@@ -367,6 +409,33 @@ mod tests {
             &[],
         );
         assert!(!m.is_low(t1 + Duration::from_secs(999)));
+    }
+
+    #[test]
+    fn biggest_programs_come_first_in_the_chosen_column() {
+        let make = |pid, name: &str, ws_private, private, gpu| Proc {
+            ws_private,
+            private,
+            gpu,
+            gpu_ram: gpu,
+            ..proc(pid, 0, name, 1)
+        };
+        // Нейросеть почти не видна в рабочем наборе, но держит ОЗУ через видеоядро.
+        let list = [
+            make(1, "browser", 900, 1500, 10),
+            make(2, "ai", 50, 7000, 6000),
+            make(3, "leak", 5, 9000, 0),
+        ];
+        let mut m = monitor();
+        m.update(Instant::now(), Memory::default(), 0, &list);
+        let mut order = |by| {
+            m.cfg.sort = by;
+            m.sort();
+            m.apps.iter().map(|a| a.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(Sort::Ram), ["ai", "browser", "leak"]);
+        assert_eq!(order(Sort::Private), ["leak", "ai", "browser"]);
+        assert_eq!(order(Sort::Gpu), ["ai", "browser", "leak"]);
     }
 
     #[test]
